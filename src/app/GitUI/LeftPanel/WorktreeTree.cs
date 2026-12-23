@@ -17,19 +17,29 @@ internal sealed class WorktreeTree(TreeNode treeNode, IGitUICommandsSource uiCom
     // The worktree or folder selected before the reload, by path.
     private (bool IsFolder, string Path)? _selectedBeforeReload;
 
-    internal void Refresh()
+    /// <summary>
+    ///  Reloads the worktree nodes.
+    /// </summary>
+    /// <param name="worktreesTask">
+    ///  An already started fetch of the worktrees to display, shared with the revision refresh so that
+    ///  <c>git worktree list</c> does not run twice; <see langword="null"/> to fetch the worktrees here.
+    /// </param>
+    internal void Refresh(Task<IReadOnlyList<GitWorktree>>? worktreesTask = null)
     {
         if (!IsAttached)
         {
             return;
         }
 
-        ReloadWorktrees();
+        ReloadWorktrees(worktreesTask);
     }
 
     // The worktrees are not loaded from refs, so there are no refs to get.
-    private JoinableTask ReloadWorktrees()
-        => ReloadNodesDetached((_, cancellationToken) => LoadNodesAsync(cancellationToken), getRefs: _ => []);
+    // The shared fetch runs on the thread pool and does not need the UI thread to complete.
+#pragma warning disable VSTHRD003 // Avoid awaiting foreign Tasks
+    private JoinableTask ReloadWorktrees(Task<IReadOnlyList<GitWorktree>>? worktreesTask = null)
+        => ReloadNodesDetached((_, cancellationToken) => LoadNodesAsync(worktreesTask, cancellationToken), getRefs: _ => []);
+#pragma warning restore VSTHRD003 // Avoid awaiting foreign Tasks
 
     /// <summary>
     ///  Remembers the expanded folders and the selected node by their path on disk. Unlike their path in the tree, which
@@ -104,16 +114,20 @@ internal sealed class WorktreeTree(TreeNode treeNode, IGitUICommandsSource uiCom
         }
     }
 
-    private async Task<Nodes> LoadNodesAsync(CancellationToken token)
+    private async Task<Nodes> LoadNodesAsync(Task<IReadOnlyList<GitWorktree>>? worktreesTask, CancellationToken token)
     {
         await TaskScheduler.Default;
         token.ThrowIfCancellationRequested();
 
-        return FillWorktreeTree(token);
+        // Fetched off the UI thread so the (potentially slow) git call never blocks the UI.
+        // A superseded reload must not wait for a slow shared fetch, so the await observes the token.
+#pragma warning disable VSTHRD003 // Avoid awaiting foreign Tasks
+        IReadOnlyList<GitWorktree> worktrees = worktreesTask is null
+            ? Module.GetWorktrees()
+            : await worktreesTask.WithCancellation(token);
+#pragma warning restore VSTHRD003 // Avoid awaiting foreign Tasks
+        return FillWorktreeTree(worktrees, Module.WorkingDir, token);
     }
-
-    private Nodes FillWorktreeTree(CancellationToken token)
-        => FillWorktreeTree(Module.GetWorktrees(), Module.WorkingDir, token);
 
     private Nodes FillWorktreeTree(IReadOnlyList<GitWorktree> worktrees, string workingDir, CancellationToken token)
     {
@@ -500,8 +514,30 @@ internal sealed class WorktreeTree(TreeNode treeNode, IGitUICommandsSource uiCom
         "SYSTEMROOT",
     ];
 
+    private static readonly IReadOnlyDictionary<string, GitWorktree> NoWorktrees = new Dictionary<string, GitWorktree>();
+
+    /// <summary>
+    ///  Gets the worktrees by the branch checked out in them.
+    /// </summary>
+    private static IReadOnlyDictionary<string, GitWorktree> GetWorktreeByBranch(IEnumerable<WorktreeNode> worktreeNodes)
+    {
+        Dictionary<string, GitWorktree> worktreeByBranch = new(StringComparer.Ordinal);
+        foreach (WorktreeNode node in worktreeNodes)
+        {
+            if (node.Worktree is { HeadType: GitWorktreeHeadType.Branch, Branch: string branch })
+            {
+                // Git checks out a branch in one worktree only, unless forced to.
+                worktreeByBranch.TryAdd(branch, node.Worktree);
+            }
+        }
+
+        return worktreeByBranch;
+    }
+
     protected override void PostFillTreeViewNode(bool firstTime)
     {
+        BranchWorktreesChanged?.Invoke(GetWorktreeByBranch(DepthEnumerator<WorktreeNode>()));
+
         if (!firstTime)
         {
             RestoreFolders();
@@ -524,6 +560,45 @@ internal sealed class WorktreeTree(TreeNode treeNode, IGitUICommandsSource uiCom
             folder.Expand();
         }
     }
+
+    /// <summary>
+    ///  Raised on the UI thread with the worktrees by the branch checked out in them, each time the worktrees are loaded,
+    ///  and with none when the tree is hidden.
+    /// </summary>
+    internal event Action<IReadOnlyDictionary<string, GitWorktree>>? BranchWorktreesChanged;
+
+    public override void Dispose()
+    {
+        // Disposing detaches the tree, which must not restyle the branches of a panel being disposed.
+        BranchWorktreesChanged = null;
+        base.Dispose();
+    }
+
+    protected override void OnAttached()
+    {
+        base.OnAttached();
+
+        // The tree is shown again with the worktrees loaded before it was hidden, without a reload.
+        BranchWorktreesChanged?.Invoke(GetWorktreeByBranch(ShownWorktrees()));
+    }
+
+    protected override void OnDetached()
+    {
+        base.OnDetached();
+
+        // No worktrees are loaded while the tree is hidden.
+        BranchWorktreesChanged?.Invoke(NoWorktrees);
+    }
+
+    /// <summary>
+    ///  Finds the node of the worktree at <paramref name="path"/>.
+    /// </summary>
+    internal WorktreeNode? FindWorktree(string path)
+        => ShownWorktrees().FirstOrDefault(node => node.Worktree.Path == path);
+
+    // Switching to another repository clears the tree view, but keeps the nodes of the previous one until the next load.
+    private IEnumerable<WorktreeNode> ShownWorktrees()
+        => DepthEnumerator<WorktreeNode>().Where(node => node.TreeViewNode.TreeView is not null);
 
     public void CreateWorktree(IWin32Window owner)
     {
